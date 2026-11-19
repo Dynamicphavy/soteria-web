@@ -105,11 +105,28 @@ async function createPostgres(connectionString: string): Promise<Database> {
 /* ------------------------------------------------------------------ */
 
 /**
+ * The module specifier, held in a variable so that no bundler can follow it.
+ *
+ * This is not a style choice. PGlite carries a 7.8 MB `postgres.wasm`, and
+ * written as a literal the specifier is traced and that file is copied into
+ * the Cloudflare Worker — where it can never run, because production always
+ * has DATABASE_URL and this function is therefore never called. It was
+ * larger than everything else in the bundle put together.
+ *
+ * A variable specifier stays a runtime import: Node resolves it when the
+ * development fallback actually needs it, and the production build has no
+ * idea it exists.
+ */
+const PGLITE = "@electric-sql/pglite";
+
+/**
  * @param dataDir A directory to persist to, or `undefined` for an in-memory
  *                database that vanishes with the process (used by tests).
  */
 export async function createPglite(dataDir?: string): Promise<Database> {
-  const { PGlite } = await import("@electric-sql/pglite");
+  const { PGlite } = (await import(
+    /* webpackIgnore: true */ /* turbopackIgnore: true */ PGLITE
+  )) as typeof import("@electric-sql/pglite");
   const pg = await PGlite.create(dataDir);
 
   return {

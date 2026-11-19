@@ -52,3 +52,7 @@ next-env.d.ts
 
 # A PGlite directory left behind by a crash, kept only until you delete it.
 .pglite.broken-*/
+
+# Cloudflare build output and local Worker state.
+.open-next/
+.wrangler/

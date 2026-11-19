@@ -1,0 +1,31 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+
+  // The Worker that serves this site. `npm run cf:build` compiles the Next
+  // build into `.open-next/`; nothing in there is written by hand, and none
+  // of it is committed.
+  "name": "soteria-web",
+  "main": ".open-next/worker.js",
+
+  // Pinned on purpose. The runtime's behaviour is tied to this date, so it
+  // changes when somebody decides to change it, not because a deploy
+  // happened to run on a later day.
+  "compatibility_date": "2026-11-19",
+
+  // Required: the password hashing is Node's scrypt, and the database
+  // driver is node-postgres over a real TCP socket. Both need the Node
+  // compatibility layer. Dates from 2026-08-04 enable it anyway; it is
+  // written out so the dependency is visible rather than implied.
+  "compatibility_flags": ["nodejs_compat"],
+
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+
+  // DATABASE_URL is NOT here. It is a secret, set with
+  // `wrangler secret put DATABASE_URL`, because this file is committed.
+  "observability": {
+    "enabled": true
+  }
+}
