@@ -39,3 +39,16 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Local dev and tests fall back to PGlite in .pglite/
+.pglite/
+
+# The example is the one env file worth keeping: it documents DATABASE_URL
+# without holding one. Everything else matching .env* stays out.
+!.env.example
+
+# A password this machine printed once. Never leaves it.
+.first-password.txt
+
+# A PGlite directory left behind by a crash, kept only until you delete it.
+.pglite.broken-*/

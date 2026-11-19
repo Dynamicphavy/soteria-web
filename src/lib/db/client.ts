@@ -1,0 +1,177 @@
+/**
+ * Database access.
+ *
+ * Two drivers, one interface:
+ *
+ *   • `DATABASE_URL` set   → node-postgres against a real PostgreSQL server.
+ *                            This is what production uses.
+ *   • `DATABASE_URL` unset → PGlite, PostgreSQL compiled to WebAssembly,
+ *                            running in-process against `.pglite/`.
+ *
+ * PGlite exists so `npm run dev` and `npm test` work with no database server
+ * to install and no container to start. It is genuinely PostgreSQL, so the
+ * same SQL and the same migrations run on both — but it is single-process and
+ * file-backed, so it is a development convenience and nothing more.
+ *
+ * NEVER point production at PGlite. See db/README.md.
+ *
+ * This module is server-only. It is deliberately not marked with the
+ * `server-only` package, because the migration script and the test suite
+ * import it from plain Node, where that package throws. Nothing under
+ * `src/lib/db/` may ever be imported from a `"use client"` component.
+ */
+
+export type Row = Record<string, unknown>;
+
+export interface Queryable {
+  query<T extends Row = Row>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<{ rows: T[] }>;
+}
+
+export interface Database extends Queryable {
+  /** Multi-statement SQL, for migrations. Not parameterised. */
+  exec(sql: string): Promise<void>;
+  /** Runs `fn` in a transaction, rolling back if it throws. */
+  transaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T>;
+  /** Which driver this is, for diagnostics and startup warnings. */
+  readonly driver: "postgres" | "pglite";
+  close(): Promise<void>;
+}
+
+/* ------------------------------------------------------------------ */
+/* node-postgres                                                       */
+/* ------------------------------------------------------------------ */
+
+async function createPostgres(connectionString: string): Promise<Database> {
+  // Imported dynamically so that a PGlite-only development machine never has
+  // to resolve it, and vice versa.
+  const { Pool } = await import("pg");
+
+  const pool = new Pool({
+    connectionString,
+    max: Number(process.env.DATABASE_POOL_MAX ?? 10),
+    // Managed Postgres (Neon, Supabase, RDS) terminates TLS with a chain the
+    // Node bundle does not always carry. Opt in explicitly rather than
+    // silently disabling verification.
+    ssl:
+      process.env.DATABASE_SSL === "no-verify"
+        ? { rejectUnauthorized: false }
+        : process.env.DATABASE_SSL === "off"
+          ? false
+          : { rejectUnauthorized: true },
+  });
+
+  return {
+    driver: "postgres",
+    async query<T extends Row = Row>(sql: string, params?: readonly unknown[]) {
+      const result = await pool.query(sql, params as unknown[]);
+      return { rows: result.rows as T[] };
+    },
+    async exec(sql: string) {
+      await pool.query(sql);
+    },
+    async transaction<T>(fn: (tx: Queryable) => Promise<T>) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const out = await fn({
+          async query<R extends Row = Row>(
+            sql: string,
+            params?: readonly unknown[],
+          ) {
+            const result = await client.query(sql, params as unknown[]);
+            return { rows: result.rows as R[] };
+          },
+        });
+        await client.query("COMMIT");
+        return out;
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+    async close() {
+      await pool.end();
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* PGlite                                                              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * @param dataDir A directory to persist to, or `undefined` for an in-memory
+ *                database that vanishes with the process (used by tests).
+ */
+export async function createPglite(dataDir?: string): Promise<Database> {
+  const { PGlite } = await import("@electric-sql/pglite");
+  const pg = await PGlite.create(dataDir);
+
+  return {
+    driver: "pglite",
+    async query<T extends Row = Row>(sql: string, params?: readonly unknown[]) {
+      const result = await pg.query<T>(sql, params as unknown[]);
+      return { rows: result.rows };
+    },
+    async exec(sql: string) {
+      await pg.exec(sql);
+    },
+    async transaction<T>(fn: (tx: Queryable) => Promise<T>) {
+      // PGlite rolls back automatically if the callback throws.
+      return pg.transaction(async (tx) => {
+        return fn({
+          async query<R extends Row = Row>(
+            sql: string,
+            params?: readonly unknown[],
+          ) {
+            const result = await tx.query<R>(sql, params as unknown[]);
+            return { rows: result.rows };
+          },
+        });
+      }) as Promise<T>;
+    },
+    async close() {
+      await pg.close();
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Resolution                                                          */
+/* ------------------------------------------------------------------ */
+
+const DEV_DATA_DIR = ".pglite";
+
+// Cached on globalThis so Next.js hot reloads reuse one pool rather than
+// opening a fresh one on every edit.
+const cache = globalThis as typeof globalThis & {
+  __soteriaDb?: Promise<Database>;
+};
+
+export function getDb(): Promise<Database> {
+  cache.__soteriaDb ??= (async () => {
+    const url = process.env.DATABASE_URL;
+
+    if (url) return createPostgres(url);
+
+    if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "DATABASE_URL is not set. The staff portal needs a PostgreSQL " +
+          "database in production — PGlite is for local development only.",
+      );
+    }
+
+    console.warn(
+      "[soteria] DATABASE_URL is not set — using the local PGlite database " +
+        `in ${DEV_DATA_DIR}/. Development only.`,
+    );
+    return createPglite(DEV_DATA_DIR);
+  })();
+
+  return cache.__soteriaDb;
+}
