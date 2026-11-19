@@ -47,7 +47,22 @@ export interface Database extends Queryable {
 async function createPostgres(connectionString: string): Promise<Database> {
   // Imported dynamically so that a PGlite-only development machine never has
   // to resolve it, and vice versa.
-  const { Pool } = await import("pg");
+  //
+  // `pg` is CommonJS. Whether `await import("pg")` exposes `Pool` as a named
+  // export or only under `default` depends on who is doing the loading —
+  // Node's interop detects it, the bundlers do not always agree. Taking
+  // either shape costs one line and removes a class of "is not a
+  // constructor" failure that only ever appears in a deployed environment,
+  // because development runs on PGlite and never reaches this function.
+  const imported = await import("pg");
+  const Pool = imported.Pool ?? imported.default?.Pool;
+
+  if (!Pool) {
+    throw new Error(
+      "Could not load the PostgreSQL driver: `pg` exposed neither Pool nor " +
+        "default.Pool. This is a packaging problem, not a configuration one.",
+    );
+  }
 
   const pool = new Pool({
     connectionString,
