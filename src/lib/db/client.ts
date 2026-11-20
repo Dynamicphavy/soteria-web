@@ -44,6 +44,24 @@ export interface Database extends Queryable {
 /* node-postgres                                                       */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Everything both Postgres adapters need to open a connection.
+ */
+function connectionOptions(connectionString: string) {
+  return {
+    connectionString,
+    // Managed Postgres (Neon, Supabase, RDS) terminates TLS with a chain the
+    // Node bundle does not always carry. Opt in explicitly rather than
+    // silently disabling verification.
+    ssl:
+      process.env.DATABASE_SSL === "no-verify"
+        ? { rejectUnauthorized: false }
+        : process.env.DATABASE_SSL === "off"
+          ? false
+          : ({ rejectUnauthorized: true } as const),
+  };
+}
+
 async function createPostgres(connectionString: string): Promise<Database> {
   // Imported dynamically so that a PGlite-only development machine never has
   // to resolve it, and vice versa.
@@ -65,17 +83,8 @@ async function createPostgres(connectionString: string): Promise<Database> {
   }
 
   const pool = new Pool({
-    connectionString,
+    ...connectionOptions(connectionString),
     max: Number(process.env.DATABASE_POOL_MAX ?? 10),
-    // Managed Postgres (Neon, Supabase, RDS) terminates TLS with a chain the
-    // Node bundle does not always carry. Opt in explicitly rather than
-    // silently disabling verification.
-    ssl:
-      process.env.DATABASE_SSL === "no-verify"
-        ? { rejectUnauthorized: false }
-        : process.env.DATABASE_SSL === "off"
-          ? false
-          : { rejectUnauthorized: true },
   });
 
   return {
@@ -111,6 +120,93 @@ async function createPostgres(connectionString: string): Promise<Database> {
     },
     async close() {
       await pool.end();
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* node-postgres, one connection per use                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The same database, for the Cloudflare Workers runtime.
+ *
+ * A pool cannot be shared between requests there. A socket belongs to the
+ * request that opened it and the runtime tears it down when that request
+ * ends; a pooled client handed to the *next* request looks alive, accepts a
+ * query, and never answers. The symptom is not an error but a hang — "the
+ * Workers runtime canceled this request because it detected that your
+ * Worker\'s code had hung" — which is how this reached production. The first
+ * query in a fresh isolate always works, so signing in succeeded and the
+ * page it redirected to died.
+ *
+ * So: open a connection, use it, close it. One handshake per query is a real
+ * cost, paid over the network to Neon, and the answer to it is Hyperdrive
+ * pooling on Cloudflare\'s side — not a pool in here that the runtime will
+ * not let us keep. See DEPLOY.md.
+ */
+async function createPostgresPerUse(
+  connectionString: string,
+): Promise<Database> {
+  const imported = await import("pg");
+  const Client = imported.Client ?? imported.default?.Client;
+
+  if (!Client) {
+    throw new Error(
+      "Could not load the PostgreSQL driver: `pg` exposed neither Client " +
+        "nor default.Client. This is a packaging problem, not a " +
+        "configuration one.",
+    );
+  }
+
+  /** Opens a connection, hands it to `fn`, and always closes it again. */
+  async function withClient<T>(
+    fn: (client: InstanceType<typeof Client>) => Promise<T>,
+  ): Promise<T> {
+    const client = new Client(connectionOptions(connectionString));
+    await client.connect();
+    try {
+      return await fn(client);
+    } finally {
+      // A failure to hang up must not mask the real error above it.
+      await client.end().catch(() => {});
+    }
+  }
+
+  return {
+    driver: "postgres",
+    async query<T extends Row = Row>(sql: string, params?: readonly unknown[]) {
+      return withClient(async (client) => {
+        const result = await client.query(sql, params as unknown[]);
+        return { rows: result.rows as T[] };
+      });
+    },
+    async exec(sql: string) {
+      await withClient((client) => client.query(sql));
+    },
+    async transaction<T>(fn: (tx: Queryable) => Promise<T>) {
+      return withClient(async (client) => {
+        await client.query("BEGIN");
+        try {
+          const out = await fn({
+            async query<R extends Row = Row>(
+              sql: string,
+              params?: readonly unknown[],
+            ) {
+              const result = await client.query(sql, params as unknown[]);
+              return { rows: result.rows as R[] };
+            },
+          });
+          await client.query("COMMIT");
+          return out;
+        } catch (error) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw error;
+        }
+      });
+    },
+    async close() {
+      // Nothing is held open to close.
     },
   };
 }
@@ -180,15 +276,35 @@ export async function createPglite(dataDir?: string): Promise<Database> {
 const DEV_DATA_DIR = ".pglite";
 
 // Cached on globalThis so Next.js hot reloads reuse one pool rather than
-// opening a fresh one on every edit.
+// opening a fresh one on every edit. That caching is a development
+// convenience, and on Workers it is a bug — see `onWorkers` below.
 const cache = globalThis as typeof globalThis & {
   __soteriaDb?: Promise<Database>;
 };
 
-export function getDb(): Promise<Database> {
-  cache.__soteriaDb ??= (async () => {
-    const url = process.env.DATABASE_URL;
+/**
+ * True inside the Cloudflare Workers runtime.
+ *
+ * `workerd` sets this user agent, and it is the documented way to recognise
+ * it. Checking the runtime rather than `NODE_ENV` is deliberate: this is not
+ * a question about production, it is a question about whether a socket may
+ * outlive the request that opened it.
+ */
+function onWorkers(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    navigator.userAgent === "Cloudflare-Workers"
+  );
+}
 
+export function getDb(): Promise<Database> {
+  const url = process.env.DATABASE_URL;
+
+  // Not cached, and not a pool. Every request gets its own connections and
+  // closes them, because the runtime will not let it keep them.
+  if (url && onWorkers()) return createPostgresPerUse(url);
+
+  cache.__soteriaDb ??= (async () => {
     if (url) return createPostgres(url);
 
     if (process.env.NODE_ENV === "production") {
