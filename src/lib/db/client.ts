@@ -45,20 +45,52 @@ export interface Database extends Queryable {
 /* ------------------------------------------------------------------ */
 
 /**
- * Everything both Postgres adapters need to open a connection.
+ * The certificate authority to verify the database's TLS certificate
+ * against, when the one presented is not in the bundle Node carries.
+ *
+ * Supabase signs its pooler certificate with its own root, so a connection
+ * there fails with SELF_SIGNED_CERT_IN_CHAIN. The answer is to supply that
+ * root, not to stop checking: `DATABASE_SSL=no-verify` makes every
+ * connection to the database unauthenticated, and this one carries patient
+ * contact details across the public internet.
+ *
+ * Held as base64 so it survives a single-line `.env` file and
+ * `wrangler secret put` unmangled. PEM text is accepted too.
  */
-function connectionOptions(connectionString: string) {
+function certificateAuthority(): string | undefined {
+  const value = process.env.DATABASE_SSL_CA?.trim();
+  if (!value) return undefined;
+  return value.startsWith("-----BEGIN")
+    ? value
+    : Buffer.from(value, "base64").toString("utf8");
+}
+
+/**
+ * Everything both Postgres adapters need to open a connection.
+ *
+ * `tls: false` is for Hyperdrive and nothing else. The hop from the Worker to
+ * Hyperdrive does not leave Cloudflare's network, and Hyperdrive makes the
+ * TLS connection to the database itself — with verification, against the CA
+ * uploaded for it. See `hyperdriveConnectionString` below.
+ */
+function connectionOptions(connectionString: string, tls = true) {
+  const ca = certificateAuthority();
+
+  if (!tls) return { connectionString, ssl: false as const };
+
   return {
     connectionString,
     // Managed Postgres (Neon, Supabase, RDS) terminates TLS with a chain the
-    // Node bundle does not always carry. Opt in explicitly rather than
-    // silently disabling verification.
+    // Node bundle does not always carry. Supply the root and keep checking;
+    // opt out explicitly, and visibly, rather than by default.
     ssl:
       process.env.DATABASE_SSL === "no-verify"
         ? { rejectUnauthorized: false }
         : process.env.DATABASE_SSL === "off"
           ? false
-          : ({ rejectUnauthorized: true } as const),
+          : ca
+            ? { ca, rejectUnauthorized: true }
+            : ({ rejectUnauthorized: true } as const),
   };
 }
 
@@ -147,6 +179,7 @@ async function createPostgres(connectionString: string): Promise<Database> {
  */
 async function createPostgresPerUse(
   connectionString: string,
+  tls = true,
 ): Promise<Database> {
   const imported = await import("pg");
   const Client = imported.Client ?? imported.default?.Client;
@@ -163,7 +196,7 @@ async function createPostgresPerUse(
   async function withClient<T>(
     fn: (client: InstanceType<typeof Client>) => Promise<T>,
   ): Promise<T> {
-    const client = new Client(connectionOptions(connectionString));
+    const client = new Client(connectionOptions(connectionString, tls));
     await client.connect();
     try {
       return await fn(client);
@@ -297,12 +330,66 @@ function onWorkers(): boolean {
   );
 }
 
+/**
+ * The Hyperdrive connection string, when Hyperdrive is bound.
+ *
+ * This binding is not a convenience. The Workers runtime terminates TLS
+ * itself and verifies the certificate against its own root store: it ignores
+ * a `ca` passed to node-postgres, and it ignores `rejectUnauthorized: false`
+ * too. Supabase signs its pooler certificate with Supabase's own private
+ * root, so every TLS connection from inside the Worker failed with a bare
+ * "internal error" — no handshake, no Postgres, nothing to read in the log.
+ * Only an unencrypted connection worked, and that is not an option for a
+ * database holding patient contact details.
+ *
+ * Hyperdrive moves the TLS connection to Cloudflare's own network, where a
+ * private CA *can* be supplied — uploaded with
+ * `wrangler cert upload certificate-authority` and attached to the config
+ * with `--ca-certificate-id`, under `--sslmode verify-full`. It also pools
+ * connections, which is the real answer to the one-handshake-per-query cost
+ * that `createPostgresPerUse` pays. See DEPLOY.md.
+ *
+ * Absent outside Workers, and absent during the build, when there is no
+ * request and therefore no context — hence the catch.
+ */
+async function hyperdriveConnectionString(): Promise<string | undefined> {
+  try {
+    const { getCloudflareContext } = await import("@opennextjs/cloudflare");
+    const env = getCloudflareContext().env as unknown as {
+      HYPERDRIVE?: { connectionString?: string };
+    };
+    return env?.HYPERDRIVE?.connectionString;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The database as the Workers runtime can reach it.
+ *
+ * Not cached, and not a pool: a socket belongs to the request that opened it,
+ * so every request opens its own connections and closes them again.
+ */
+async function createWorkersDb(url: string | undefined): Promise<Database> {
+  const hyperdrive = await hyperdriveConnectionString();
+  if (hyperdrive) return createPostgresPerUse(hyperdrive, false);
+
+  if (!url) {
+    throw new Error(
+      "Neither a HYPERDRIVE binding nor DATABASE_URL is available. The " +
+        "staff portal cannot reach a database.",
+    );
+  }
+
+  // No Hyperdrive: go straight to the database. This works only where the
+  // certificate is signed by a publicly trusted CA — see above.
+  return createPostgresPerUse(url, true);
+}
+
 export function getDb(): Promise<Database> {
   const url = process.env.DATABASE_URL;
 
-  // Not cached, and not a pool. Every request gets its own connections and
-  // closes them, because the runtime will not let it keep them.
-  if (url && onWorkers()) return createPostgresPerUse(url);
+  if (onWorkers()) return createWorkersDb(url);
 
   cache.__soteriaDb ??= (async () => {
     if (url) return createPostgres(url);

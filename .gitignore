@@ -53,6 +53,11 @@ next-env.d.ts
 # A PGlite directory left behind by a crash, kept only until you delete it.
 .pglite.broken-*/
 
+# The database URL for `wrangler dev`/`cf:preview`. Same value as
+# .env.local, different file because wrangler reads this one.
+.dev.vars
+.dev.vars.*
+
 # Cloudflare build output and local Worker state.
 .open-next/
 .wrangler/
