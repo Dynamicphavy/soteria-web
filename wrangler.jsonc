@@ -5,7 +5,9 @@
   // build into `.open-next/`; nothing in there is written by hand, and none
   // of it is committed.
   "name": "soteria-web",
-  "main": ".open-next/worker.js",
+  // worker.js wraps the generated .open-next/worker.js to add partial
+  // downloads for the home page videos (see the comment in worker.js).
+  "main": "worker.js",
 
   // Pinned on purpose. The runtime's behaviour is tied to this date, so it
   // changes when somebody decides to change it, not because a deploy
@@ -20,7 +22,13 @@
 
   "assets": {
     "directory": ".open-next/assets",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
+    // Exact paths only, as OpenNext requires once run_worker_first is set.
+    "html_handling": "none",
+    "not_found_handling": "none",
+    // Videos go through worker.js first so Safari gets the partial
+    // (Range) responses it needs before it will play them.
+    "run_worker_first": ["/videos/*"]
   },
 
   // DATABASE_URL is NOT here. It is a secret, set with

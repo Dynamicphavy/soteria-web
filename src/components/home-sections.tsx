@@ -396,6 +396,56 @@ export function WhySoteria() {
 }
 
 /* ------------------------------------------------------------------ */
+/* 6b. Video adverts                                                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Upright (9:16) phone adverts, served from /public/videos. They are
+ * compressed to 720p (~3–4 MB each) and use preload="none" with a poster
+ * image, so nothing is downloaded until a visitor presses play — this
+ * matters for patients on mobile data. No autoplay, no sound by surprise.
+ * To swap an advert, replace the .mp4 and .jpg of the same name.
+ */
+const videoAds = [
+  { src: "/videos/soteria-ad-1.mp4", poster: "/videos/soteria-ad-1.jpg", label: "Soteria video 1" },
+  { src: "/videos/soteria-ad-2.mp4", poster: "/videos/soteria-ad-2.jpg", label: "Soteria video 2" },
+  { src: "/videos/soteria-ad-3.mp4", poster: "/videos/soteria-ad-3.jpg", label: "Soteria video 3" },
+];
+
+export function VideoAds() {
+  return (
+    <Section className="bg-white">
+      <Container>
+        <SectionHeading
+          eyebrow="Watch"
+          title="See Soteria in under 30 seconds"
+          align="center"
+        />
+        <ul className="-mx-4 mt-12 flex snap-x snap-mandatory gap-4 overflow-x-auto px-4 pb-4 md:mx-auto md:grid md:max-w-4xl md:grid-cols-3 md:gap-6 md:overflow-visible md:px-0 md:pb-0">
+          {videoAds.map((v) => (
+            <li
+              key={v.src}
+              className="w-[70%] shrink-0 snap-center sm:w-[45%] md:w-auto"
+            >
+              <video
+                controls
+                playsInline
+                preload="none"
+                poster={v.poster}
+                aria-label={v.label}
+                className="aspect-[9/16] w-full rounded-card bg-brand-950 object-cover shadow-sm"
+              >
+                <source src={v.src} type="video/mp4" />
+              </video>
+            </li>
+          ))}
+        </ul>
+      </Container>
+    </Section>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* 7. Testimonials — static grid, no auto-rotating carousel            */
 /* ------------------------------------------------------------------ */
 

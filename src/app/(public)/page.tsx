@@ -7,6 +7,7 @@ import {
   Testimonials,
   TrustStrip,
   TurnaroundBand,
+  VideoAds,
   WhySoteria,
 } from "@/components/home-sections";
 
@@ -18,6 +19,7 @@ export default function HomePage() {
       <ServicesGrid />
       <StepByStep />
       <TurnaroundBand />
+      <VideoAds />
       <WhySoteria />
       <Testimonials />
       <ReferrersBand />
